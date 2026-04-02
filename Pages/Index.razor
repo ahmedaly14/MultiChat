@@ -1,0 +1,685 @@
+@page "/"
+@using Microsoft.AspNetCore.SignalR.Client
+@inject NavigationManager Nav
+@inject IJSRuntime JS
+@implements IAsyncDisposable
+
+<PageTitle>MultiChat</PageTitle>
+
+@if (!isRegistered)
+{
+    <!-- ══════════════ LOGIN SCREEN ══════════════ -->
+    <div class="login-screen">
+        <div class="login-card">
+            <div class="login-logo">
+                <div class="logo-hex">◈</div>
+                <h1>MultiChat</h1>
+                <p>Real-time messaging with SignalR</p>
+            </div>
+            <div class="login-form">
+                <input class="login-input @(loginError != null ? "error" : "")"
+                       type="text"
+                       placeholder="Choose a username…"
+                       maxlength="24"
+                       @bind="loginUsername"
+                       @bind:event="oninput"
+                       @onkeydown="LoginKeyDown" />
+                @if (loginError != null)
+                {
+                    <p class="login-error">@loginError</p>
+                }
+                <button class="login-btn" @onclick="Register"
+                        disabled="@(string.IsNullOrWhiteSpace(loginUsername) || loggingIn)">
+                    @if (loggingIn) { <span class="spinner"></span> }
+                    <span>@(loggingIn ? "Connecting…" : "Join Chat")</span>
+                </button>
+            </div>
+            <div class="login-footer">
+                <span class="conn-indicator @(hubConnected ? "on" : "off")"></span>
+                @(hubConnected ? "Server ready" : "Connecting to server…")
+            </div>
+        </div>
+    </div>
+}
+else
+{
+    <!-- ══════════════ MAIN LAYOUT ══════════════ -->
+    <div class="app-layout">
+
+        <!-- ── LEFT SIDEBAR ── -->
+        <aside class="sidebar @(sidebarOpen ? "open" : "")">
+            <!-- Me -->
+            <div class="sidebar-me">
+                <div class="avatar" style="background:@me!.AvatarColor">@Initials(me.Username)</div>
+                <div class="me-info">
+                    <div class="me-name">@me.Username</div>
+                    <div class="me-status"><span class="online-dot"></span> Online</div>
+                </div>
+                <button class="icon-btn-sm" @onclick="ToggleSidebar" title="Close">✕</button>
+            </div>
+
+            <!-- Search -->
+            <div class="search-wrap">
+                <input class="search-input" placeholder="🔍 Search users & groups…"
+                       @bind="searchQuery" @bind:event="oninput" />
+            </div>
+
+            <!-- Users -->
+            <div class="sidebar-section">
+                <div class="section-header">
+                    <span>PEOPLE</span>
+                    <span class="badge">@FilteredUsers.Count(u => u.IsOnline)</span>
+                </div>
+                @foreach (var u in FilteredUsers.Where(u => u.Id != me.Id))
+                {
+                    var isActive = activeChat?.Type == ChatType.Private && activeChat.Id == u.Id;
+                    var hasTyping = typingIndicators.ContainsKey($"dm:{u.Id}");
+                    <button class="chat-item @(isActive ? "active" : "")"
+                            @onclick="() => OpenPrivateChat(u)" @key="u.Id">
+                        <div class="item-avatar" style="background:@u.AvatarColor">
+                            @Initials(u.Username)
+                            <span class="status-dot @(u.IsOnline ? "online" : "offline")"></span>
+                        </div>
+                        <div class="item-info">
+                            <div class="item-name">@u.Username</div>
+                            @if (hasTyping)
+                            {
+                                <div class="item-preview typing-text">typing…</div>
+                            }
+                            else if (dmPreviews.TryGetValue(u.Id, out var prev))
+                            {
+                                <div class="item-preview">@Truncate(prev, 28)</div>
+                            }
+                        </div>
+                        @if (unread.TryGetValue(u.Id, out var n) && n > 0 && !isActive)
+                        {
+                            <span class="unread-badge">@(n > 99 ? "99+" : n)</span>
+                        }
+                    </button>
+                }
+            </div>
+
+            <!-- Groups -->
+            <div class="sidebar-section">
+                <div class="section-header">
+                    <span>GROUPS</span>
+                    <button class="new-group-btn" @onclick="OpenNewGroupModal" title="New group">+</button>
+                </div>
+                @foreach (var g in FilteredGroups)
+                {
+                    var isActive = activeChat?.Type == ChatType.Group && activeChat.Id == g.Id;
+                    var hasTyping = typingIndicators.ContainsKey($"group:{g.Id}");
+                    <button class="chat-item @(isActive ? "active" : "")"
+                            @onclick="() => OpenGroupChat(g)" @key="g.Id">
+                        <div class="item-avatar group-avatar" style="background:@g.AvatarColor">
+                            @g.Name[0].ToString().ToUpper()
+                        </div>
+                        <div class="item-info">
+                            <div class="item-name">@g.Name</div>
+                            @if (hasTyping)
+                            {
+                                <div class="item-preview typing-text">
+                                    @typingIndicators.GetValueOrDefault($"group:{g.Id}") is typing…
+                                </div>
+                            }
+                            else
+                            {
+                                <div class="item-preview">@g.MemberCount members</div>
+                            }
+                        </div>
+                        @if (unread.TryGetValue(g.Id, out var n) && n > 0 && !isActive)
+                        {
+                            <span class="unread-badge">@(n > 99 ? "99+" : n)</span>
+                        }
+                    </button>
+                }
+                @if (!myGroups.Any())
+                {
+                    <p class="empty-hint">No groups yet. Create one!</p>
+                }
+            </div>
+        </aside>
+
+        <!-- ── MAIN CHAT AREA ── -->
+        <main class="chat-main">
+            @if (activeChat is null)
+            {
+                <!-- Empty state -->
+                <div class="empty-chat">
+                    <div class="empty-icon">◈</div>
+                    <h2>Select a conversation</h2>
+                    <p>Choose a person or group from the sidebar to start chatting.</p>
+                    <div class="online-count">
+                        <span class="online-dot"></span>
+                        @allUsers.Count(u => u.IsOnline && u.Id != me?.Id) people online
+                    </div>
+                </div>
+            }
+            else
+            {
+                <!-- Topbar -->
+                <div class="chat-topbar">
+                    <button class="menu-btn" @onclick="ToggleSidebar">
+                        <span></span><span></span><span></span>
+                    </button>
+                    @if (activeChat.Type == ChatType.Private)
+                    {
+                        var partner = allUsers.FirstOrDefault(u => u.Id == activeChat.Id);
+                        <div class="partner-avatar" style="background:@(partner?.AvatarColor ?? "#555")">
+                            @Initials(activeChat.Name)
+                            <span class="status-dot @(partner?.IsOnline == true ? "online" : "offline") topbar-status"></span>
+                        </div>
+                        <div class="topbar-info">
+                            <div class="topbar-name">@activeChat.Name</div>
+                            <div class="topbar-sub">
+                                @if (typingIndicators.ContainsKey($"dm:{activeChat.Id}"))
+                                { <span class="typing-sub">typing…</span> }
+                                else
+                                { @(partner?.IsOnline == true ? "Online" : "Offline") }
+                            </div>
+                        </div>
+                    }
+                    else
+                    {
+                        var grp = myGroups.FirstOrDefault(g => g.Id == activeChat.Id);
+                        <div class="partner-avatar group-avatar" style="background:@(grp?.AvatarColor ?? "#6366f1")">
+                            @activeChat.Name[0].ToString().ToUpper()
+                        </div>
+                        <div class="topbar-info">
+                            <div class="topbar-name">@activeChat.Name</div>
+                            <div class="topbar-sub">
+<Component />                            </div>
+                        </div>
+                        <div class="topbar-actions-right">
+                            <button class="topbar-action-btn" @onclick="ShowGroupInfo" title="Group info">ℹ</button>
+                            <button class="topbar-action-btn leave" @onclick="LeaveCurrentGroup" title="Leave group">↗</button>
+                        </div>
+                    }
+                </div>
+
+                <!-- Messages -->
+                <div class="messages-area" id="messagesArea">
+                    @if (currentMessages.Count == 0)
+                    {
+                        <div class="no-messages">
+                            <p>No messages yet. Say hello! 👋</p>
+                        </div>
+                    }
+                    @{
+                        ChatMessage? prev = null;
+                    }
+                    @foreach (var msg in currentMessages)
+                    {
+                        var isMine    = msg.SenderId == me!.Id;
+                        var isSystem  = msg.Type == MessageType.System;
+                        var groupSend = !isMine && prev?.SenderId != msg.SenderId;
+                        prev = msg;
+
+                        if (isSystem)
+                        {
+                            <div class="system-msg" @key="msg.Id">@msg.Content</div>
+                        }
+                        else
+                        {
+                            <div class="msg-row @(isMine ? "mine" : "theirs")" @key="msg.Id">
+                                @if (!isMine && groupSend)
+                                {
+                                    <div class="msg-avatar" style="background:@msg.AvatarColor">
+                                        @Initials(msg.SenderName)
+                                    </div>
+                                }
+                                else if (!isMine)
+                                {
+                                    <div class="msg-avatar-placeholder"></div>
+                                }
+                                <div class="msg-col">
+                                    @if (!isMine && (groupSend || activeChat.Type == ChatType.Group))
+                                    {
+                                        <div class="msg-sender">@msg.SenderName</div>
+                                    }
+                                    <div class="msg-bubble @(isMine ? "mine" : "theirs")">
+                                        @msg.Content
+                                    </div>
+                                    <div class="msg-time @(isMine ? "right" : "left")">
+                                        @msg.Timestamp.ToLocalTime().ToString("HH:mm")
+                                    </div>
+                                </div>
+                            </div>
+                        }
+                    }
+                </div>
+
+                <!-- Input -->
+                <div class="input-bar">
+                    <textarea id="msgInput"
+                              class="msg-input"
+                              placeholder="Type a message… (Enter to send)"
+                              @bind="inputText"
+                              @bind:event="oninput"
+                              @onkeydown="InputKeyDown"
+                              @onfocus="OnInputFocus"
+                              @onblur="OnInputBlur"
+                              rows="1"
+                              maxlength="4000"></textarea>
+                    <button class="send-btn" @onclick="SendCurrentMessage"
+                            disabled="@string.IsNullOrWhiteSpace(inputText)">↑</button>
+                </div>
+            }
+        </main>
+    </div>
+
+    <!-- ══ NEW GROUP MODAL ══ -->
+    @if (showNewGroupModal)
+    {
+        <div class="modal-overlay" @onclick="CloseNewGroupModal">
+            <div class="modal" @onclick:stopPropagation="true">
+                <div class="modal-header">
+                    <h3>Create New Group</h3>
+                    <button class="modal-close" @onclick="CloseNewGroupModal">✕</button>
+                </div>
+                <div class="modal-body">
+                    <label class="field-label">Group Name</label>
+                    <input class="modal-input" type="text" placeholder="e.g. Team Standup"
+                           @bind="newGroupName" maxlength="40" />
+
+                    <label class="field-label" style="margin-top:16px">Add Members</label>
+                    <div class="member-list">
+                        @foreach (var u in allUsers.Where(u => u.Id != me!.Id))
+                        {
+                            var selected = newGroupMembers.Contains(u.Id);
+                            <button class="member-item @(selected ? "selected" : "")"
+                                    @onclick="() => ToggleMember(u.Id)" @key="u.Id">
+                                <div class="member-avatar" style="background:@u.AvatarColor">@Initials(u.Username)</div>
+                                <span>@u.Username</span>
+                                @if (selected) { <span class="check">✓</span> }
+                            </button>
+                        }
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button class="btn-cancel" @onclick="CloseNewGroupModal">Cancel</button>
+                    <button class="btn-create" @onclick="CreateGroup"
+                            disabled="@(string.IsNullOrWhiteSpace(newGroupName))">
+                        Create Group
+                    </button>
+                </div>
+            </div>
+        </div>
+    }
+
+    <!-- ══ GROUP INFO PANEL ══ -->
+    @if (showGroupInfo && activeChat?.Type == ChatType.Group)
+    {
+        var grp = myGroups.FirstOrDefault(g => g.Id == activeChat.Id);
+        <div class="modal-overlay" @onclick="() => showGroupInfo = false">
+            <div class="modal" @onclick:stopPropagation="true">
+                <div class="modal-header">
+                    <h3>@grp?.Name</h3>
+                    <button class="modal-close" @onclick="() => showGroupInfo = false">✕</button>
+                </div>
+                <div class="modal-body">
+                    <label class="field-label">Members (@(grp?.MemberCount))</label>
+                    <div class="member-list">
+                        @if (grp is not null)
+                        {
+                            @foreach (var uid in grp.MemberIds)
+                            {
+                                var u = allUsers.FirstOrDefault(x => x.Id == uid);
+                                if (u is null) continue;
+                                <div class="member-item static">
+                                    <div class="member-avatar" style="background:@u.AvatarColor">@Initials(u.Username)</div>
+                                    <span>@u.Username</span>
+                                    <span class="status-pill @(u.IsOnline ? "on" : "off")">@(u.IsOnline ? "Online" : "Offline")</span>
+                                </div>
+                            }
+                        }
+                    </div>
+                </div>
+            </div>
+        </div>
+    }
+}
+
+@code {
+    // ── Hub ────────────────────────────────────────────────────────────
+    private HubConnection? hub;
+    private bool hubConnected = false;
+
+    // ── Auth state ─────────────────────────────────────────────────────
+    private bool isRegistered = false;
+    private bool loggingIn    = false;
+    private string loginUsername = "";
+    private string? loginError   = null;
+    private ChatUserDto? me;
+
+    // ── Chat state ─────────────────────────────────────────────────────
+    private List<ChatUserDto>  allUsers  = new();
+    private List<ChatGroupDto> myGroups  = new();
+    private List<ChatMessage>  currentMessages = new();
+    private string inputText = "";
+    private bool sidebarOpen = true;
+    private string searchQuery = "";
+
+    // active conversation
+    record ActiveChat(ChatType Type, string Id, string Name);
+    enum ChatType { Private, Group }
+    private ActiveChat? activeChat = null;
+
+    // unread counts
+    private Dictionary<string, int>    unread         = new();
+    // last message preview per DM
+    private Dictionary<string, string> dmPreviews     = new();
+    // typing: key = "dm:{userId}" or "group:{groupId}", value = sender name
+    private Dictionary<string, string> typingIndicators = new();
+    private System.Timers.Timer? typingTimer;
+    private bool isTyping = false;
+
+    // New group modal
+    private bool   showNewGroupModal = false;
+    private string newGroupName      = "";
+    private List<string> newGroupMembers = new();
+
+    private bool showGroupInfo = false;
+
+    // ── Filtering ──────────────────────────────────────────────────────
+    private IEnumerable<ChatUserDto> FilteredUsers =>
+        string.IsNullOrWhiteSpace(searchQuery)
+            ? allUsers
+            : allUsers.Where(u => u.Username.Contains(searchQuery, StringComparison.OrdinalIgnoreCase));
+
+    private IEnumerable<ChatGroupDto> FilteredGroups =>
+        string.IsNullOrWhiteSpace(searchQuery)
+            ? myGroups
+            : myGroups.Where(g => g.Name.Contains(searchQuery, StringComparison.OrdinalIgnoreCase));
+
+    // ── Lifecycle ──────────────────────────────────────────────────────
+    protected override async Task OnInitializedAsync() => await ConnectHub();
+
+    private async Task ConnectHub()
+    {
+        hub = new HubConnectionBuilder()
+            .WithUrl(Nav.ToAbsoluteUri("/hubs/chat"))
+            .WithAutomaticReconnect()
+            .Build();
+
+        RegisterHubHandlers();
+
+        hub.Reconnected += _ => { hubConnected = true;  return InvokeAsync(StateHasChanged); };
+        hub.Closed      += _ => { hubConnected = false; return InvokeAsync(StateHasChanged); };
+
+        try
+        {
+            await hub.StartAsync();
+            hubConnected = true;
+        }
+        catch { hubConnected = false; }
+        StateHasChanged();
+    }
+
+    private void RegisterHubHandlers()
+    {
+        hub!.On<RegisterResponse>("Registered", async r =>
+        {
+            if (!r.Success) { loginError = r.Error; loggingIn = false; await InvokeAsync(StateHasChanged); return; }
+            me           = r.User;
+            allUsers     = r.Users;
+            myGroups     = r.Groups;
+            isRegistered = true;
+            loggingIn    = false;
+            await InvokeAsync(StateHasChanged);
+        });
+
+        hub.On<List<ChatUserDto>>("UserList", async users =>
+        {
+            allUsers = users;
+            await InvokeAsync(StateHasChanged);
+        });
+
+        hub.On<ChatUserDto>("UserJoined", async u =>
+        {
+            if (!allUsers.Any(x => x.Id == u.Id)) allUsers.Add(u);
+            else { var idx = allUsers.FindIndex(x => x.Id == u.Id); allUsers[idx] = u; }
+            await InvokeAsync(StateHasChanged);
+        });
+
+        hub.On<string, string>("UserLeft", async (userId, username) =>
+        {
+            var u = allUsers.FirstOrDefault(x => x.Id == userId);
+            if (u is not null) u.IsOnline = false;
+            await InvokeAsync(StateHasChanged);
+        });
+
+        hub.On<ChatMessage>("ReceivePrivateMessage", async msg =>
+        {
+            var partnerId = msg.SenderId == me?.Id ? msg.RecipientId! : msg.SenderId;
+            dmPreviews[partnerId] = msg.Content;
+
+            if (activeChat?.Type == ChatType.Private && activeChat.Id == partnerId)
+            {
+                currentMessages.Add(msg);
+                await InvokeAsync(async () => { StateHasChanged(); await ScrollToBottom(); });
+            }
+            else if (msg.SenderId != me?.Id)
+            {
+                unread[partnerId] = (unread.GetValueOrDefault(partnerId)) + 1;
+                await InvokeAsync(StateHasChanged);
+            }
+        });
+
+        hub.On<ChatMessage>("ReceiveGroupMessage", async msg =>
+        {
+            if (activeChat?.Type == ChatType.Group && activeChat.Id == msg.GroupId)
+            {
+                currentMessages.Add(msg);
+                await InvokeAsync(async () => { StateHasChanged(); await ScrollToBottom(); });
+            }
+            else if (msg.SenderId != me?.Id && msg.GroupId is not null)
+            {
+                unread[msg.GroupId] = (unread.GetValueOrDefault(msg.GroupId)) + 1;
+                await InvokeAsync(StateHasChanged);
+            }
+        });
+
+        hub.On<ChatGroupDto>("GroupCreated", async g =>
+        {
+            if (!myGroups.Any(x => x.Id == g.Id)) myGroups.Add(g);
+            await InvokeAsync(StateHasChanged);
+        });
+
+        hub.On<ChatGroupDto>("GroupUpdated", async g =>
+        {
+            var idx = myGroups.FindIndex(x => x.Id == g.Id);
+            if (idx >= 0) myGroups[idx] = g; else myGroups.Add(g);
+            await InvokeAsync(StateHasChanged);
+        });
+
+        hub.On<string, List<ChatMessage>>("PrivateHistory", async (otherId, msgs) =>
+        {
+            currentMessages = msgs;
+            await InvokeAsync(async () => { StateHasChanged(); await ScrollToBottom(); });
+        });
+
+        hub.On<string, List<ChatMessage>>("GroupHistory", async (groupId, msgs) =>
+        {
+            currentMessages = msgs;
+            await InvokeAsync(async () => { StateHasChanged(); await ScrollToBottom(); });
+        });
+
+        hub.On<string, string, string?, string?>("UserTyping", async (senderId, senderName, recipientId, groupId) =>
+        {
+            var key = recipientId is not null ? $"dm:{senderId}" : $"group:{groupId}";
+            typingIndicators[key] = senderName;
+            await InvokeAsync(StateHasChanged);
+
+            await Task.Delay(3000);
+            typingIndicators.Remove(key);
+            await InvokeAsync(StateHasChanged);
+        });
+
+        hub.On<string, string?, string?>("UserStopTyping", async (senderId, recipientId, groupId) =>
+        {
+            var key = recipientId is not null ? $"dm:{senderId}" : $"group:{groupId}";
+            typingIndicators.Remove(key);
+            await InvokeAsync(StateHasChanged);
+        });
+
+        hub.On<string>("Error", async msg =>
+        {
+            loginError = msg;
+            loggingIn  = false;
+            await InvokeAsync(StateHasChanged);
+        });
+    }
+
+    // ── Registration ───────────────────────────────────────────────────
+    private async Task Register()
+    {
+        if (string.IsNullOrWhiteSpace(loginUsername) || !hubConnected) return;
+        loggingIn  = true;
+        loginError = null;
+        StateHasChanged();
+        await hub!.InvokeAsync("Register", loginUsername.Trim());
+    }
+
+    private async Task LoginKeyDown(KeyboardEventArgs e)
+    {
+        if (e.Key == "Enter") await Register();
+    }
+
+    // ── Open conversations ─────────────────────────────────────────────
+    private async Task OpenPrivateChat(ChatUserDto user)
+    {
+        activeChat      = new ActiveChat(ChatType.Private, user.Id, user.Username);
+        currentMessages = new();
+        unread.Remove(user.Id);
+        showGroupInfo   = false;
+        StateHasChanged();
+        await hub!.InvokeAsync("GetPrivateHistory", user.Id);
+        await JS.InvokeVoidAsync("focusElement", "msgInput");
+    }
+
+    private async Task OpenGroupChat(ChatGroupDto g)
+    {
+        activeChat      = new ActiveChat(ChatType.Group, g.Id, g.Name);
+        currentMessages = new();
+        unread.Remove(g.Id);
+        showGroupInfo   = false;
+        StateHasChanged();
+        await hub!.InvokeAsync("GetGroupHistory", g.Id);
+        await JS.InvokeVoidAsync("focusElement", "msgInput");
+    }
+
+    // ── Sending ────────────────────────────────────────────────────────
+    private async Task SendCurrentMessage()
+    {
+        if (string.IsNullOrWhiteSpace(inputText) || activeChat is null) return;
+        var text = inputText.Trim();
+        inputText = "";
+        isTyping  = false;
+        await JS.InvokeVoidAsync("resetTextarea", "msgInput");
+
+        if (activeChat.Type == ChatType.Private)
+            await hub!.InvokeAsync("SendPrivateMessage", activeChat.Id, text);
+        else
+            await hub!.InvokeAsync("SendGroupMessage", activeChat.Id, text);
+
+        await StopTypingSignal();
+    }
+
+    private async Task InputKeyDown(KeyboardEventArgs e)
+    {
+        if (e.Key == "Enter" && !e.ShiftKey)
+        {
+            await SendCurrentMessage();
+            return;
+        }
+        await SendTypingSignal();
+    }
+
+    // ── Typing indicators ──────────────────────────────────────────────
+    private async Task OnInputFocus() { }
+    private async Task OnInputBlur()  => await StopTypingSignal();
+
+    private async Task SendTypingSignal()
+    {
+        if (activeChat is null || isTyping) return;
+        isTyping = true;
+        if (activeChat.Type == ChatType.Private)
+            await hub!.InvokeAsync("Typing", activeChat.Id, (string?)null);
+        else
+            await hub!.InvokeAsync("Typing", (string?)null, activeChat.Id);
+
+        typingTimer?.Stop();
+        typingTimer = new System.Timers.Timer(2500);
+        typingTimer.Elapsed += async (_, _) => await StopTypingSignal();
+        typingTimer.AutoReset = false;
+        typingTimer.Start();
+    }
+
+    private async Task StopTypingSignal()
+    {
+        if (!isTyping) return;
+        isTyping = false;
+        typingTimer?.Stop();
+        if (activeChat?.Type == ChatType.Private)
+            await hub!.InvokeAsync("StopTyping", activeChat.Id, (string?)null);
+        else if (activeChat?.Type == ChatType.Group)
+            await hub!.InvokeAsync("StopTyping", (string?)null, activeChat.Id);
+    }
+
+    // ── Groups ─────────────────────────────────────────────────────────
+    private void OpenNewGroupModal()
+    {
+        newGroupName    = "";
+        newGroupMembers = new();
+        showNewGroupModal = true;
+        StateHasChanged();
+    }
+
+    private void CloseNewGroupModal() => showNewGroupModal = false;
+
+    private void ToggleMember(string uid)
+    {
+        if (newGroupMembers.Contains(uid)) newGroupMembers.Remove(uid);
+        else newGroupMembers.Add(uid);
+    }
+
+    private async Task CreateGroup()
+    {
+        if (string.IsNullOrWhiteSpace(newGroupName)) return;
+        showNewGroupModal = false;
+        await hub!.InvokeAsync("CreateGroup", newGroupName, newGroupMembers);
+    }
+
+    private async Task LeaveCurrentGroup()
+    {
+        if (activeChat?.Type != ChatType.Group) return;
+        await hub!.InvokeAsync("LeaveGroup", activeChat.Id);
+        myGroups.RemoveAll(g => g.Id == activeChat.Id);
+        activeChat = null;
+        StateHasChanged();
+    }
+
+    private void ShowGroupInfo() => showGroupInfo = !showGroupInfo;
+    private void ToggleSidebar() => sidebarOpen = !sidebarOpen;
+
+    // ── Helpers ────────────────────────────────────────────────────────
+    private static string Initials(string name) =>
+        name.Length > 0 ? name[0].ToString().ToUpper() : "?";
+
+    private static string Truncate(string s, int max) =>
+        s.Length <= max ? s : s[..max] + "…";
+
+    private async Task ScrollToBottom() =>
+        await JS.InvokeVoidAsync("scrollToBottom", "messagesArea");
+
+    public async ValueTask DisposeAsync()
+    {
+        typingTimer?.Dispose();
+        if (hub is not null)
+        {
+            await hub.StopAsync();
+            await hub.DisposeAsync();
+        }
+    }
+}
